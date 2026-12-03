@@ -754,48 +754,37 @@ def build_local_attendance_answer(prompt: str, cls: dict, date_today: str, stude
     return "\n".join(lines)
 
 
-models_to_try = [
-            "gemini-3.5-flash-lite",
-            "gemini-3.5-flash",
-            "gemini-flash-latest",
-        ]
+models_to_try = ["gemini-3.5-flash-lite", "gemini-2.5-flash", "gemini-2.0-flash"]
+reply_text = None
 
-        for attempt in range(2):
-            for model_name in models_to_try:
+for model_name in models_to_try:
+            url = f"https://generativelanguage.googleapis.com/v1beta/models/{model_name}:generateContent?key={GEMINI_API_KEY}"
+            for attempt in range(2):
                 try:
-                    url = f"https://generativelanguage.googleapis.com/v1beta/models/{model_name}:generateContent?key={GEMINI_API_KEY}"
-                    body = pyjson.dumps({
-                        "contents": [{"parts": [{"text": system_context}]}]
-                    }).encode("utf-8")
                     req = urllib.request.Request(
                         url,
-                        data=body,
+                        data=json.dumps(payload).encode("utf-8"),
                         headers={"Content-Type": "application/json"},
                         method="POST",
                     )
-                    with urllib.request.urlopen(req, timeout=20) as resp:
-                        parsed = pyjson.loads(resp.read().decode("utf-8"))
-                        text = (
-                            parsed.get("candidates", [{}])[0]
-                            .get("content", {})
-                            .get("parts", [{}])[0]
-                            .get("text", "")
-                        )
-                        if text:
-                            return {"reply": text.strip()}
-                except urllib.error.HTTPError as http_err:
-                    # Skip deprecated/unavailable (404) or temporarily busy (429/503) models and try the next one
-                    if http_err.code in (404, 429, 503):
+                    with urllib.request.urlopen(req, timeout=15) as resp:
+                        result = json.loads(resp.read().decode("utf-8"))
+                        candidates = result.get("candidates", [])
+                        if candidates:
+                            parts = candidates[0].get("content", {}).get("parts", [])
+                            if parts:
+                                reply_text = parts[0].get("text", "").strip()
+                    if reply_text:
+                        break
+                except urllib.error.HTTPError as e:
+                    if e.code in (429, 503) and attempt == 0:
+                        time.sleep(1.5)
                         continue
-                    err_body = http_err.read().decode("utf-8", errors="ignore")
-                    try:
-                        err_msg = pyjson.loads(err_body).get("error", {}).get("message", err_body)
-                    except Exception:
-                        err_msg = err_body
-                    return {"reply": f"Gemini API Error (HTTP {http_err.code}): {err_msg}"}
+                    break
                 except Exception:
-                    continue
-            time.sleep(1.2)
+                    break
+            if reply_text:
+                break
 
 if __name__ == "__main__":
     import uvicorn
