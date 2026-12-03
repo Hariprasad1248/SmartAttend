@@ -36,3 +36,4 @@ __pycache__/
 Thumbs.db
 .vscode/
 .idea/
+echo "MyAttendance _ Supabase*" >> .gitignore
