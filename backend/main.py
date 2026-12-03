@@ -1,29 +1,27 @@
 import os
-import random
 import math
-from datetime import date
-from typing import Optional
+import random
+from datetime import datetime
+from typing import List, Optional, Any
 
 from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 from dotenv import load_dotenv
 from supabase import create_client, Client
-from google import genai
 
 load_dotenv()
 
-SUPABASE_URL = os.getenv("SUPABASE_URL")
-SUPABASE_KEY = os.getenv("SUPABASE_KEY")
-GEMINI_API_KEY = os.getenv("GEMINI_API_KEY")
+SUPABASE_URL = os.getenv("SUPABASE_URL", "").strip()
+SUPABASE_KEY = os.getenv("SUPABASE_KEY", "").strip()
+GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "").strip()
 
 if not SUPABASE_URL or not SUPABASE_KEY:
-    raise RuntimeError("Missing SUPABASE_URL or SUPABASE_KEY in backend/.env")
+    raise RuntimeError("SUPABASE_URL and SUPABASE_KEY must be set in backend/.env")
 
 supabase: Client = create_client(SUPABASE_URL, SUPABASE_KEY)
-gemini_client = genai.Client(api_key=GEMINI_API_KEY) if GEMINI_API_KEY else None
 
-app = FastAPI(title="SmartAttend AI — Multi-Class 7-Period Backend")
+app = FastAPI(title="SmartAttend AI Backend")
 
 app.add_middleware(
     CORSMiddleware,
@@ -34,31 +32,32 @@ app.add_middleware(
 )
 
 
-# ==================== PYDANTIC SCHEMAS ====================
+# ==================== PYDANTIC MODELS ====================
 
 class LoginRequest(BaseModel):
     user_id: str
     password: str
-    role: str  # "student" | "teacher" | "hod" | "admin"
+    role: str
 
 
 class CreateClassRequest(BaseModel):
     dept: str
     year: int
     section: str
-    admin_id: str
+    admin_id: Optional[str] = None
 
 
-class AdminAddStudentRequest(BaseModel):
+class AddStudentRequest(BaseModel):
     dept: str
     year: int
     section: str
     reg_no: str
     student_name: str
     password: str
+    face_id: Optional[Any] = None
 
 
-class AdminAddTeacherRequest(BaseModel):
+class AddTeacherRequest(BaseModel):
     dept: str
     year: int
     section: str
@@ -67,13 +66,20 @@ class AdminAddTeacherRequest(BaseModel):
     password: str
 
 
-class FaceRegisterRequest(BaseModel):
+class HodAddRequest(BaseModel):
+    dept: str
+    id: str
+    name: str
+    password: str
+
+
+class RegisterFaceRequest(BaseModel):
     reg_no: str
     students_table: str
-    descriptor: list[float]
+    descriptor: Any
 
 
-class SessionStartRequest(BaseModel):
+class StartSessionRequest(BaseModel):
     dept: str
     year: int
     section: str
@@ -82,20 +88,21 @@ class SessionStartRequest(BaseModel):
     teacher_name: str
 
 
-class SessionEndRequest(BaseModel):
+class EndSessionRequest(BaseModel):
     dept: str
     year: int
     section: str
     session_number: int
 
 
-class AttendanceMarkRequest(BaseModel):
+class MarkAttendanceRequest(BaseModel):
     reg_no: str
     dept: str
     year: int
     section: str
     otp: str
-    face_descriptor: list[float]
+    face_descriptor: List[float]
+    liveness_verified: Optional[bool] = False
     simulate_campus_wifi: bool = True
 
 
@@ -106,303 +113,351 @@ class AIQueryRequest(BaseModel):
     section: str
 
 
-# ==================== HELPERS ====================
+# ==================== HELPER FUNCTIONS ====================
 
-def get_class_meta(dept: str, year: int, section: str) -> dict:
+def today_str() -> str:
+    return datetime.now().strftime("%Y-%m-%d")
+
+
+def get_class_record(dept: str, year: int, section: str) -> dict:
+    clean_dept = dept.strip().upper()
+    clean_sec = section.strip().upper()
     res = (
         supabase.table("classes")
         .select("*")
-        .eq("dept", dept.strip().upper())
+        .eq("dept", clean_dept)
         .eq("year", int(year))
-        .eq("section", section.strip().upper())
+        .eq("section", clean_sec)
         .execute()
     )
     if not res.data:
         raise HTTPException(
             status_code=404,
-            detail=f"Class {dept} Year {year} Sec {section} not found. Ask Admin to create it first."
+            detail=f"Class {clean_dept} Year {year} Section {clean_sec} not found.",
         )
     return res.data[0]
 
 
-def euclidean_distance(vec1: list[float], vec2: list[float]) -> float:
-    if not vec1 or not vec2 or len(vec1) != len(vec2):
+def euclidean_distance(vec1: List[float], vec2: List[float]) -> float:
+    if len(vec1) != len(vec2):
         return 999.0
-    return math.sqrt(sum((float(a) - float(b)) ** 2 for a, b in zip(vec1, vec2)))
+    return math.sqrt(sum((a - b) ** 2 for a, b in zip(vec1, vec2)))
 
 
-def face_matches(stored_desc: list[float], live_desc: list[float], threshold: float = 0.38) -> tuple[bool, float]:
-    dist = euclidean_distance(stored_desc, live_desc)
-    return (dist <= threshold, round(dist, 4))
+def compute_best_face_distance(stored_face: Any, live_descriptor: List[float]) -> float:
+    """
+    Supports both single 128D descriptor [float, ...] and multi-angle descriptor lists
+    [[float, ...], [float, ...]] so slight head tilts and glasses match accurately.
+    """
+    if not stored_face or not isinstance(stored_face, list):
+        return 999.0
+
+    # Multi-sample format: list of 128D vectors
+    if isinstance(stored_face[0], list):
+        distances = [
+            euclidean_distance(sample, live_descriptor)
+            for sample in stored_face
+            if isinstance(sample, list) and len(sample) == len(live_descriptor)
+        ]
+        return min(distances) if distances else 999.0
+
+    # Single 128D vector format
+    return euclidean_distance(stored_face, live_descriptor)
 
 
-# ==================== AUTHENTICATION ====================
+def recalc_attendance_row(row: dict) -> dict:
+    present = 0
+    absent = 0
+    for p in range(1, 8):
+        val = row.get(f"period_{p}", "-")
+        if val == "P":
+            present += 1
+        elif val == "A":
+            absent += 1
+    return {
+        "total_periods": present + absent,
+        "present": present,
+        "absent": absent,
+    }
 
-@app.get("/")
-def health_check():
-    return {"status": "online", "service": "SmartAttend AI 7-Period Backend"}
+
+# ==================== AUTH & DEPARTMENTS ====================
+
+@app.get("/departments")
+def get_departments():
+    res = supabase.table("departments").select("*").execute()
+    return res.data or []
 
 
 @app.post("/auth/login")
-def login_user(data: LoginRequest):
+def login(data: LoginRequest):
     uid = data.user_id.strip()
     pwd = data.password.strip()
     role = data.role.strip().lower()
 
     if role == "admin":
-        res = supabase.table("admin").select("*").eq("id", uid).execute()
+        res = supabase.table("admin").select("*").eq("id", uid).eq("password", pwd).execute()
         if not res.data:
-            raise HTTPException(status_code=404, detail="Admin ID not found.")
-        admin_user = res.data[0]
-        if str(admin_user.get("password", "")).strip() != pwd:
-            raise HTTPException(status_code=401, detail="Incorrect Admin password.")
+            raise HTTPException(status_code=401, detail="Invalid Admin ID or Password.")
+        admin = res.data[0]
         return {
-            "message": f"Welcome, {admin_user['name']}!",
-            "user": {"id": admin_user["id"], "name": admin_user["name"], "role": "admin"},
+            "user": {
+                "id": admin["id"],
+                "name": admin.get("admin_name") or admin.get("name") or "College Admin",
+                "role": "admin",
+            }
         }
 
     if role == "hod":
-        res = supabase.table("hod").select("*").eq("id", uid).execute()
+        res = supabase.table("hod").select("*").eq("id", uid).eq("password", pwd).execute()
         if not res.data:
-            raise HTTPException(status_code=404, detail="HOD ID not found.")
-        hod_user = res.data[0]
-        if str(hod_user.get("password", "")).strip() != pwd:
-            raise HTTPException(status_code=401, detail="Incorrect HOD password.")
+            raise HTTPException(status_code=401, detail="Invalid HOD ID or Password.")
+        hod = res.data[0]
         return {
-            "message": f"Welcome, {hod_user['hod_name']}!",
             "user": {
-                "id": hod_user["id"],
-                "name": hod_user["hod_name"],
+                "id": hod["id"],
+                "name": hod.get("hod_name") or "Department HOD",
+                "dept": hod.get("dept"),
                 "role": "hod",
-                "dept": hod_user["dept"],
-            },
+            }
         }
 
-    classes = supabase.table("classes").select("*").execute().data or []
+    # Check all created classes for student or teacher
+    classes_res = supabase.table("classes").select("*").execute()
+    all_classes = classes_res.data or []
 
     if role == "teacher":
-        # Check class-specific teachers tables first
-        for cls in classes:
-            t_res = supabase.table(cls["teachers_table"]).select("*").eq("id", uid).execute()
-            if t_res.data:
-                t = t_res.data[0]
-                if str(t.get("password", "")).strip() != pwd:
-                    raise HTTPException(status_code=401, detail="Incorrect Teacher password.")
+        for cls in all_classes:
+            t_table = cls["teachers_table"]
+            res = supabase.table(t_table).select("*").eq("id", uid).eq("password", pwd).execute()
+            if res.data:
+                teacher = res.data[0]
                 return {
-                    "message": f"Welcome, {t['teacher_name']}!",
                     "user": {
-                        "id": t["id"],
-                        "name": t["teacher_name"],
-                        "role": "teacher",
+                        "id": teacher["id"],
+                        "name": teacher["teacher_name"],
                         "dept": cls["dept"],
                         "year": cls["year"],
                         "section": cls["section"],
+                        "role": "teacher",
                         "tables": cls,
-                    },
+                    }
                 }
-        # Fallback to global dept_teachers table
-        dt_res = supabase.table("dept_teachers").select("*").eq("id", uid).execute()
+        # Fallback to global dept_teachers if present
+        dt_res = supabase.table("dept_teachers").select("*").eq("id", uid).eq("password", pwd).execute()
         if dt_res.data:
-            t = dt_res.data[0]
-            if str(t.get("password", "")).strip() != pwd:
-                raise HTTPException(status_code=401, detail="Incorrect Teacher password.")
+            dt = dt_res.data[0]
             return {
-                "message": f"Welcome, {t['teacher_name']}!",
                 "user": {
-                    "id": t["id"],
-                    "name": t["teacher_name"],
+                    "id": dt["id"],
+                    "name": dt["teacher_name"],
+                    "dept": dt["dept"],
                     "role": "teacher",
-                    "dept": t["dept"],
-                },
+                }
             }
-        raise HTTPException(status_code=404, detail="Teacher ID not found.")
+        raise HTTPException(status_code=401, detail="Invalid Teacher ID or Password.")
 
-    # Student Login across created class students tables
-    for cls in classes:
-        s_res = supabase.table(cls["students_table"]).select("*").eq("reg_no", uid).execute()
-        if s_res.data:
-            stu = s_res.data[0]
-            if str(stu.get("password", "")).strip() != pwd:
-                raise HTTPException(status_code=401, detail="Incorrect Student password.")
-            return {
-                "message": f"Welcome, {stu['student_name']}!",
-                "user": {
-                    "id": stu["reg_no"],
-                    "name": stu["student_name"],
-                    "role": "student",
-                    "dept": cls["dept"],
-                    "year": cls["year"],
-                    "section": cls["section"],
-                    "tables": cls,
-                },
-            }
+    if role == "student":
+        for cls in all_classes:
+            s_table = cls["students_table"]
+            res = supabase.table(s_table).select("*").eq("reg_no", uid).eq("password", pwd).execute()
+            if res.data:
+                stu = res.data[0]
+                return {
+                    "user": {
+                        "id": stu["reg_no"],
+                        "name": stu["student_name"],
+                        "dept": cls["dept"],
+                        "year": cls["year"],
+                        "section": cls["section"],
+                        "role": "student",
+                        "tables": cls,
+                    }
+                }
+        raise HTTPException(status_code=401, detail="Invalid Register Number or Password.")
 
-    raise HTTPException(status_code=404, detail="Student Register Number not found in any class.")
+    raise HTTPException(status_code=400, detail="Unsupported login role.")
 
 
-# ==================== ADMIN: CLASSES, STUDENTS & TEACHERS ====================
-
-@app.get("/departments")
-def get_departments():
-    res = supabase.table("departments").select("*").order("dept").execute()
-    return res.data or []
-
+# ==================== ADMIN ROUTES ====================
 
 @app.get("/admin/classes")
-def get_classes(dept: Optional[str] = None):
+def list_classes(dept: Optional[str] = None):
     query = supabase.table("classes").select("*")
-    if dept and dept.upper() != "ALL":
-        query = query.eq("dept", dept.upper())
+    if dept:
+        query = query.eq("dept", dept.strip().upper())
     res = query.order("dept").order("year").order("section").execute()
     return res.data or []
 
-@app.get("/hod/teachers")
-def get_hod_department_teachers(dept: str):
-    clean_dept = dept.strip().upper()
-    dept_teachers = (
-        supabase.table("dept_teachers")
-        .select("id, teacher_name, dept, face_id, created_at")
-        .eq("dept", clean_dept)
-        .order("id")
-        .execute()
-        .data or []
-    )
-    classes = (
-        supabase.table("classes")
-        .select("*")
-        .eq("dept", clean_dept)
-        .execute()
-        .data or []
-    )
-
-    # Map each teacher to the specific classes/sections they are assigned to
-    teacher_assignments = {}
-    for cls in classes:
-        cls_teachers = supabase.table(cls["teachers_table"]).select("id").execute().data or []
-        for ct in cls_teachers:
-            teacher_assignments.setdefault(ct["id"], []).append(
-                f"Year {cls['year']} - Sec {cls['section']}"
-            )
-
-    for t in dept_teachers:
-        t["assigned_classes"] = teacher_assignments.get(t["id"], ["Unassigned"])
-
-    return dept_teachers
 
 @app.post("/admin/create-class")
-def create_class(data: CreateClassRequest):
-    dept = data.dept.strip().upper()
-    sec = data.section.strip().upper()
-    if not dept or not sec:
-        raise HTTPException(status_code=400, detail="Department and Section are required.")
+def admin_create_class(data: CreateClassRequest):
+    clean_dept = data.dept.strip().upper()
+    clean_sec = data.section.strip().upper()
+    year_val = int(data.year)
 
-    rpc_res = supabase.rpc(
-        "create_class_and_tables",
-        {
-            "p_dept": dept,
-            "p_year": int(data.year),
-            "p_section": sec,
-            "p_admin_id": data.admin_id,
-        },
-    ).execute()
-
-    return {
-        "message": f"Created {dept} Year {data.year} Sec {sec} with 4 dedicated tables!",
-        "tables": rpc_res.data,
-    }
+    try:
+        res = supabase.rpc(
+            "create_class_and_tables",
+            {
+                "p_dept": clean_dept,
+                "p_year": year_val,
+                "p_section": clean_sec,
+            },
+        ).execute()
+        return {"message": f"Class {clean_dept} Year {year_val} Sec {clean_sec} created.", "data": res.data}
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=f"Could not create class: {str(exc)}")
 
 
 @app.post("/admin/add-student")
-def add_student_to_class(data: AdminAddStudentRequest):
-    cls = get_class_meta(data.dept, data.year, data.section)
-    tbl = cls["students_table"]
-    regno = data.reg_no.strip()
-    name = data.student_name.strip()
-    pwd = data.password.strip()
+def admin_add_student(data: AddStudentRequest):
+    cls = get_class_record(data.dept, data.year, data.section)
+    s_table = cls["students_table"]
+    reg_no = data.reg_no.strip()
 
-    if not regno or not name or not pwd:
-        raise HTTPException(status_code=400, detail="RegNo, Student Name, and Password are required.")
-
-    existing = supabase.table(tbl).select("reg_no").eq("reg_no", regno).execute()
+    existing = supabase.table(s_table).select("reg_no").eq("reg_no", reg_no).execute()
     if existing.data:
-        raise HTTPException(status_code=409, detail=f"{regno} already exists in {tbl}.")
+        raise HTTPException(status_code=400, detail=f"Student {reg_no} already exists in this class.")
 
-    supabase.table(tbl).insert({
-        "reg_no": regno,
-        "student_name": name,
-        "year": int(data.year),
+    payload = {
+        "reg_no": reg_no,
+        "student_name": data.student_name.strip(),
+        "year": cls["year"],
         "dept": cls["dept"],
         "section": cls["section"],
-        "password": pwd,
-    }).execute()
+        "password": data.password.strip(),
+        "face_id": data.face_id if data.face_id else None,
+    }
+    res = supabase.table(s_table).insert(payload).execute()
+    if not res.data:
+        raise HTTPException(status_code=500, detail="Failed to enroll student.")
 
-    return {"message": f"Student {name} ({regno}) added to {tbl}."}
+    return {"message": f"Student {data.student_name} enrolled successfully!"}
 
 
 @app.post("/admin/add-teacher")
-def add_teacher_to_class(data: AdminAddTeacherRequest):
-    cls = get_class_meta(data.dept, data.year, data.section)
-    tbl = cls["teachers_table"]
+def admin_add_teacher(data: AddTeacherRequest):
+    cls = get_class_record(data.dept, data.year, data.section)
+    t_table = cls["teachers_table"]
     tid = data.teacher_id.strip()
-    name = data.teacher_name.strip()
-    pwd = data.password.strip()
 
-    if not tid or not name or not pwd:
-        raise HTTPException(status_code=400, detail="Teacher ID, Name, and Password are required.")
-
-    # Upsert into global dept_teachers as well
-    supabase.table("dept_teachers").upsert({
-        "id": tid,
-        "teacher_name": name,
-        "dept": cls["dept"],
-        "password": pwd,
-    }).execute()
-
-    existing = supabase.table(tbl).select("id").eq("id", tid).execute()
+    existing = supabase.table(t_table).select("id").eq("id", tid).execute()
     if existing.data:
-        raise HTTPException(status_code=409, detail=f"Teacher {tid} is already assigned to {tbl}.")
+        raise HTTPException(status_code=400, detail=f"Teacher {tid} is already assigned to this class.")
 
-    supabase.table(tbl).insert({
+    payload = {
         "id": tid,
-        "teacher_name": name,
+        "teacher_name": data.teacher_name.strip(),
         "dept": cls["dept"],
         "section": cls["section"],
-        "password": pwd,
-    }).execute()
+        "password": data.password.strip(),
+    }
+    res = supabase.table(t_table).insert(payload).execute()
+    if not res.data:
+        raise HTTPException(status_code=500, detail="Failed to assign teacher.")
 
-    return {"message": f"Teacher {name} ({tid}) assigned to {tbl}."}
+    return {"message": f"Teacher {data.teacher_name} assigned successfully!"}
 
 
-# ==================== CLASS DATA, FACE ENROLLMENT & 7-PERIOD ATTENDANCE ====================
+@app.post("/admin/add-hod")
+def admin_add_hod(data: HodAddRequest):
+    try:
+        clean_dept = data.dept.strip().upper()
+        existing_hod = (
+            supabase.table("hod")
+            .select("id, hod_name")
+            .eq("dept", clean_dept)
+            .execute()
+        )
+        if existing_hod.data:
+            raise HTTPException(
+                status_code=400,
+                detail=f"Department {clean_dept} already has an HOD ({existing_hod.data[0]['hod_name']}). Only one HOD is allowed per department.",
+            )
+
+        res = supabase.table("hod").insert({
+            "id": data.id.strip(),
+            "hod_name": data.name.strip(),
+            "dept": clean_dept,
+            "password": data.password.strip(),
+        }).execute()
+
+        if not res.data:
+            raise HTTPException(status_code=500, detail="Failed to register HOD.")
+
+        return {"message": f"HOD ({data.name}) for the {clean_dept} department registered successfully!"}
+    except HTTPException:
+        raise
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"Database error: {str(exc)}")
+
+
+# ==================== HOD ROUTES ====================
+
+@app.get("/hod/teachers")
+def get_hod_teachers(dept: str):
+    clean_dept = dept.strip().upper()
+    classes_res = supabase.table("classes").select("*").eq("dept", clean_dept).execute()
+    teacher_map = {}
+
+    for cls in (classes_res.data or []):
+        t_res = supabase.table(cls["teachers_table"]).select("*").execute()
+        label = f"{cls['dept']} Yr {cls['year']} Sec {cls['section']}"
+        for t in (t_res.data or []):
+            tid = t["id"]
+            if tid not in teacher_map:
+                teacher_map[tid] = {
+                    "id": tid,
+                    "teacher_name": t["teacher_name"],
+                    "dept": clean_dept,
+                    "assigned_classes": [],
+                }
+            if label not in teacher_map[tid]["assigned_classes"]:
+                teacher_map[tid]["assigned_classes"].append(label)
+
+    return list(teacher_map.values())
+
+
+# ==================== CLASS OVERVIEW, SESSIONS & ATTENDANCE ====================
 
 @app.get("/class/overview")
-def get_class_overview(dept: str, year: int, section: str, target_date: Optional[str] = None):
-    cls = get_class_meta(dept, year, section)
-    query_date = target_date or date.today().isoformat()
+def get_class_overview(dept: str, year: int, section: str):
+    cls = get_class_record(dept, year, section)
+    date_today = today_str()
 
-    students = supabase.table(cls["students_table"]).select("*").order("reg_no").execute().data or []
+    students = (
+        supabase.table(cls["students_table"])
+        .select("*")
+        .order("reg_no")
+        .execute()
+        .data
+        or []
+    )
     sessions = (
         supabase.table(cls["sessions_table"])
         .select("*")
-        .eq("date", query_date)
-        .order("period_number")
+        .eq("date", date_today)
+        .order("session_number")
         .execute()
-        .data or []
+        .data
+        or []
     )
     attendance = (
         supabase.table(cls["attendance_table"])
         .select("*")
-        .eq("date", query_date)
+        .eq("date", date_today)
         .order("reg_no")
         .execute()
-        .data or []
+        .data
+        or []
     )
 
-    active_session = next((s for s in reversed(sessions) if s.get("is_active")), None)
+    active_session = next((s for s in sessions if s.get("is_active")), None)
 
     return {
-        "class_meta": cls,
-        "date": query_date,
+        "date": date_today,
+        "class_info": cls,
         "students": students,
         "sessions": sessions,
         "attendance": attendance,
@@ -411,261 +466,337 @@ def get_class_overview(dept: str, year: int, section: str, target_date: Optional
 
 
 @app.post("/student/register-face")
-def register_student_face(data: FaceRegisterRequest):
-    if not data.descriptor or len(data.descriptor) < 64:
-        raise HTTPException(status_code=400, detail="Invalid face descriptor captured.")
+def register_student_face(data: RegisterFaceRequest):
+    if not data.descriptor:
+        raise HTTPException(status_code=400, detail="Valid face descriptor required.")
 
-    tbl = data.students_table
-    all_students = supabase.table(tbl).select("reg_no,student_name,face_id").execute().data or []
-    for other in all_students:
-        if other["reg_no"] != data.reg_no and other.get("face_id"):
-            matched, _ = face_matches(other["face_id"], data.descriptor, threshold=0.38)
-            if matched:
-                raise HTTPException(
-                    status_code=409,
-                    detail=f"Duplicate Face Blocked: Face belongs to {other['student_name']} ({other['reg_no']})."
-                )
-
-    res = supabase.table(tbl).update({"face_id": data.descriptor}).eq("reg_no", data.reg_no).execute()
+    res = (
+        supabase.table(data.students_table)
+        .update({"face_id": data.descriptor})
+        .eq("reg_no", data.reg_no.strip())
+        .execute()
+    )
     if not res.data:
-        raise HTTPException(status_code=404, detail="Student not found in class table.")
-
-    return {"message": "Face ID registered successfully!"}
+        raise HTTPException(status_code=404, detail="Student record not found.")
+    return {"message": "Live multi-angle Face ID registered successfully!"}
 
 
 @app.post("/session/start")
-def start_period_session(data: SessionStartRequest):
-    try:
-        cls = get_class_meta(data.dept, data.year, data.section)
-        sessions_tbl = cls["sessions_table"]
-        students_tbl = cls["students_table"]
-        attendance_tbl = cls["attendance_table"]
-        today_str = date.today().isoformat()
+def start_session(data: StartSessionRequest):
+    cls = get_class_record(data.dept, data.year, data.section)
+    date_today = today_str()
+    period_num = int(data.period_number)
 
-        if not (1 <= int(data.period_number) <= 7):
-            raise HTTPException(status_code=400, detail="Period number must be between 1 and 7.")
+    if period_num < 1 or period_num > 7:
+        raise HTTPException(status_code=400, detail="Period number must be between 1 and 7.")
 
-        # Deactivate any currently open session in this class
-        supabase.table(sessions_tbl).update({"is_active": False}).eq("is_active", True).execute()
+    # Deactivate any currently active session in this class
+    supabase.table(cls["sessions_table"]).update({"is_active": False}).eq("is_active", True).execute()
 
-        students = supabase.table(students_tbl).select("reg_no,student_name").execute().data or []
-        total_students = len(students)
+    students = supabase.table(cls["students_table"]).select("*").execute().data or []
+    total_students = len(students)
 
-        # Ensure every student in this class has a daily 7-period row in attendance_<class> for today
-        for stu in students:
-            existing_att = (
-                supabase.table(attendance_tbl)
-                .select("id")
-                .eq("reg_no", stu["reg_no"])
-                .eq("date", today_str)
-                .execute()
-            )
-            if not existing_att.data:
-                supabase.table(attendance_tbl).insert({
-                    "reg_no": stu["reg_no"],
-                    "student_name": stu["student_name"],
-                    "date": today_str,
-                    "total_periods": 7,
-                    "present": 0,
-                    "absent": 0,
-                }).execute()
+    # Ensure today's attendance rows exist for every student
+    existing_att = (
+        supabase.table(cls["attendance_table"])
+        .select("reg_no")
+        .eq("date", date_today)
+        .execute()
+        .data
+        or []
+    )
+    existing_reg_nos = {row["reg_no"] for row in existing_att}
 
-        otp_code = str(random.randint(100000, 999999))
-        new_session = {
-            "period_number": int(data.period_number),
-            "session_name": data.session_name.strip(),
-            "date": today_str,
-            "teacher": data.teacher_name.strip(),
-            "year": cls["year"],
-            "dept": cls["dept"],
-            "section": cls["section"],
-            "total_students": total_students,
-            "present": 0,
-            "absent": total_students,
-            "otp": otp_code,
-            "is_active": True,
-        }
+    new_rows = []
+    for stu in students:
+        if stu["reg_no"] not in existing_reg_nos:
+            new_rows.append({
+                "reg_no": stu["reg_no"],
+                "student_name": stu["student_name"],
+                "date": date_today,
+                "period_1": "-",
+                "period_2": "-",
+                "period_3": "-",
+                "period_4": "-",
+                "period_5": "-",
+                "period_6": "-",
+                "period_7": "-",
+                "total_periods": 0,
+                "present": 0,
+                "absent": 0,
+            })
+    if new_rows:
+        supabase.table(cls["attendance_table"]).insert(new_rows).execute()
 
-        res = supabase.table(sessions_tbl).insert(new_session).execute()
-        if not res.data:
-            raise HTTPException(status_code=500, detail="Failed to create period session.")
+    otp = f"{random.randint(100000, 999999)}"
+    session_payload = {
+        "period_number": period_num,
+        "session_name": data.session_name.strip(),
+        "date": date_today,
+        "teacher": data.teacher_name.strip(),
+        "year": cls["year"],
+        "dept": cls["dept"],
+        "section": cls["section"],
+        "total_students": total_students,
+        "present": 0,
+        "absent": total_students,
+        "otp": otp,
+        "is_active": True,
+    }
 
-        return {"message": f"Period {data.period_number} session started!", "session": res.data[0]}
-    except HTTPException:
-        raise
-    except Exception as exc:
-        raise HTTPException(status_code=500, detail=f"Session start error: {str(exc)}")
+    res = supabase.table(cls["sessions_table"]).insert(session_payload).execute()
+    if not res.data:
+        raise HTTPException(status_code=500, detail="Failed to start session.")
+
+    return {"session": res.data[0]}
 
 
 @app.post("/session/end")
-def end_period_session(data: SessionEndRequest):
-    cls = get_class_meta(data.dept, data.year, data.section)
-    sessions_tbl = cls["sessions_table"]
-    attendance_tbl = cls["attendance_table"]
-    today_str = date.today().isoformat()
+def end_session(data: EndSessionRequest):
+    cls = get_class_record(data.dept, data.year, data.section)
+    date_today = today_str()
 
     sess_res = (
-        supabase.table(sessions_tbl)
+        supabase.table(cls["sessions_table"])
         .select("*")
         .eq("session_number", data.session_number)
         .execute()
     )
-    if sess_res.data:
-        sess = sess_res.data[0]
-        p_col = f"period_{sess['period_number']}"
+    if not sess_res.data:
+        raise HTTPException(status_code=404, detail="Session not found.")
 
-        # Mark any student still '-' for this period as 'A' (Absent)
-        att_rows = supabase.table(attendance_tbl).select("*").eq("date", today_str).execute().data or []
-        for row in att_rows:
-            if row.get(p_col) == "-":
-                row[p_col] = "A"
-            p_count = sum(1 for i in range(1, 8) if row.get(f"period_{i}") == "P")
-            a_count = sum(1 for i in range(1, 8) if row.get(f"period_{i}") == "A")
-            supabase.table(attendance_tbl).update({
-                p_col: row[p_col],
-                "present": p_count,
-                "absent": a_count,
+    session = sess_res.data[0]
+    period_col = f"period_{session['period_number']}"
+
+    att_rows = (
+        supabase.table(cls["attendance_table"])
+        .select("*")
+        .eq("date", date_today)
+        .execute()
+        .data
+        or []
+    )
+
+    present_count = 0
+    absent_count = 0
+
+    for row in att_rows:
+        if row.get(period_col) == "P":
+            present_count += 1
+        else:
+            row[period_col] = "A"
+            absent_count += 1
+            totals = recalc_attendance_row(row)
+            supabase.table(cls["attendance_table"]).update({
+                period_col: "A",
+                **totals,
             }).eq("id", row["id"]).execute()
 
-    supabase.table(sessions_tbl).update({"is_active": False}).eq("session_number", data.session_number).execute()
-    return {"message": "Period session ended and unmarked students recorded as Absent (A)."}
+    supabase.table(cls["sessions_table"]).update({
+        "is_active": False,
+        "present": present_count,
+        "absent": absent_count,
+        "total_students": present_count + absent_count,
+    }).eq("session_number", data.session_number).execute()
+
+    return {"message": "Period ended and remaining students marked absent."}
 
 
 @app.post("/attendance/mark")
-def mark_student_attendance(data: AttendanceMarkRequest):
+def mark_attendance(data: MarkAttendanceRequest):
     if not data.simulate_campus_wifi:
-        raise HTTPException(status_code=403, detail="Wi-Fi Verification Failed: Connect to Campus Wi-Fi.")
+        raise HTTPException(status_code=403, detail="Campus Wi-Fi connection required to mark attendance.")
 
-    cls = get_class_meta(data.dept, data.year, data.section)
-    students_tbl = cls["students_table"]
-    sessions_tbl = cls["sessions_table"]
-    attendance_tbl = cls["attendance_table"]
-    today_str = date.today().isoformat()
+    if not data.liveness_verified:
+        raise HTTPException(
+            status_code=403,
+            detail="Anti-spoofing check failed: Static photo detected. Blink naturally in front of the live camera.",
+        )
 
-    # 1. Verify active session & OTP
+    cls = get_class_record(data.dept, data.year, data.section)
+    date_today = today_str()
+
     sess_res = (
-        supabase.table(sessions_tbl)
+        supabase.table(cls["sessions_table"])
         .select("*")
+        .eq("date", date_today)
         .eq("is_active", True)
-        .order("session_number", desc=True)
-        .limit(1)
         .execute()
     )
     if not sess_res.data:
-        raise HTTPException(status_code=400, detail="No active period session in your class right now.")
+        raise HTTPException(status_code=400, detail="No active class session right now.")
 
-    active_sess = sess_res.data[0]
-    if str(active_sess["otp"]).strip() != str(data.otp).strip():
-        raise HTTPException(status_code=401, detail="Invalid OTP: Does not match active period OTP.")
+    active_session = sess_res.data[0]
+    if str(active_session["otp"]).strip() != str(data.otp).strip():
+        raise HTTPException(status_code=400, detail="Invalid 6-digit Class OTP.")
 
-    # 2. Verify student & Face ID
-    stu_res = supabase.table(students_tbl).select("*").eq("reg_no", data.reg_no).execute()
+    stu_res = (
+        supabase.table(cls["students_table"])
+        .select("*")
+        .eq("reg_no", data.reg_no.strip())
+        .execute()
+    )
     if not stu_res.data:
         raise HTTPException(status_code=404, detail="Student not found in this class.")
 
     student = stu_res.data[0]
-    if not student.get("face_id"):
-        raise HTTPException(status_code=400, detail="Face ID not registered yet. Complete one-time setup first.")
+    stored_face = student.get("face_id")
+    if not stored_face:
+        raise HTTPException(status_code=400, detail="Face ID not enrolled for this student.")
 
-    matched, dist = face_matches(student["face_id"], data.face_descriptor, threshold=0.38)
-    if not matched:
+    # Distance threshold 0.54 allows natural angles and glasses while rejecting different people
+    dist = compute_best_face_distance(stored_face, data.face_descriptor)
+    if dist > 0.54:
         raise HTTPException(
             status_code=401,
-            detail=f"Face Verification Failed (Distance: {dist} > 0.38). Proxy attempt blocked!"
+            detail=f"Face verification mismatch (score: {dist:.2f}). Ensure good lighting and face the camera.",
         )
 
-    # 3. Mark 'P' in period_1..period_7 for today
-    p_num = int(active_sess["period_number"])
-    p_col = f"period_{p_num}"
+    period_num = active_session["period_number"]
+    period_col = f"period_{period_num}"
 
     att_res = (
-        supabase.table(attendance_tbl)
+        supabase.table(cls["attendance_table"])
         .select("*")
-        .eq("reg_no", data.reg_no)
-        .eq("date", today_str)
+        .eq("reg_no", student["reg_no"])
+        .eq("date", date_today)
         .execute()
     )
-    if not att_res.data:
-        row = {
-            "reg_no": data.reg_no,
+
+    if att_res.data:
+        row = att_res.data[0]
+        if row.get(period_col) == "P":
+            return {"message": f"Attendance already marked Present for Period {period_num}."}
+        row[period_col] = "P"
+        totals = recalc_attendance_row(row)
+        supabase.table(cls["attendance_table"]).update({
+            period_col: "P",
+            **totals,
+        }).eq("id", row["id"]).execute()
+    else:
+        new_row = {
+            "reg_no": student["reg_no"],
             "student_name": student["student_name"],
-            "date": today_str,
-            "total_periods": 7,
-            "present": 0,
+            "date": date_today,
+            "period_1": "-",
+            "period_2": "-",
+            "period_3": "-",
+            "period_4": "-",
+            "period_5": "-",
+            "period_6": "-",
+            "period_7": "-",
+            period_col: "P",
+            "total_periods": 1,
+            "present": 1,
             "absent": 0,
         }
-        ins = supabase.table(attendance_tbl).insert(row).execute()
-        att_row = ins.data[0]
-    else:
-        att_row = att_res.data[0]
+        supabase.table(cls["attendance_table"]).insert(new_row).execute()
 
-    if att_row.get(p_col) == "P":
-        raise HTTPException(status_code=409, detail=f"Attendance already marked Present (P) for Period {p_num}.")
+    # Update live session present/absent counters
+    all_today = (
+        supabase.table(cls["attendance_table"])
+        .select("*")
+        .eq("date", date_today)
+        .execute()
+        .data
+        or []
+    )
+    total_stu = active_session.get("total_students") or len(all_today)
+    present_now = sum(1 for r in all_today if r.get(period_col) == "P")
+    absent_now = max(0, total_stu - present_now)
 
-    att_row[p_col] = "P"
-    p_count = sum(1 for i in range(1, 8) if att_row.get(f"period_{i}") == "P")
-    a_count = sum(1 for i in range(1, 8) if att_row.get(f"period_{i}") == "A")
-
-    supabase.table(attendance_tbl).update({
-        p_col: "P",
-        "present": p_count,
-        "absent": a_count,
-    }).eq("id", att_row["id"]).execute()
-
-    # 4. Update session present/absent counters
-    new_sess_present = int(active_sess.get("present", 0)) + 1
-    total_stu = int(active_sess.get("total_students", new_sess_present))
-    new_sess_absent = max(0, total_stu - new_sess_present)
-
-    supabase.table(sessions_tbl).update({
-        "present": new_sess_present,
-        "absent": new_sess_absent,
-    }).eq("session_number", active_sess["session_number"]).execute()
+    supabase.table(cls["sessions_table"]).update({
+        "present": present_now,
+        "absent": absent_now,
+    }).eq("session_number", active_session["session_number"]).execute()
 
     return {
-        "message": f"Period {p_num} Marked Present (P) for {student['student_name']}! (Face Distance: {dist})"
+        "message": f"Verified! Period {period_num} attendance marked Present for {student['student_name']}."
     }
 
 
 # ==================== GEMINI AI ASSISTANT ====================
 
-@app.post("/ai/query")
-def query_gemini_assistant(data: AIQueryRequest):
-    cls = get_class_meta(data.dept, data.year, data.section)
-    today_str = date.today().isoformat()
-    att_rows = (
-        supabase.table(cls["attendance_table"])
-        .select("*")
-        .eq("date", today_str)
-        .order("reg_no")
-        .execute()
-        .data or []
-    )
+def build_local_attendance_answer(prompt: str, cls: dict, date_today: str, students: list, sessions: list, attendance: list) -> str:
+    """Instant local fallback answer if Gemini servers hit a temporary 503 traffic spike."""
+    q = prompt.lower()
+    total = len(students)
 
-    lines = []
-    for r in att_rows:
-        periods_str = " ".join([f"P{i}:{r.get(f'period_{i}', '-')}" for i in range(1, 8)])
+    if not attendance:
+        return f"For {cls['dept']} Year {cls['year']} Sec {cls['section']} on {date_today}: {total} students enrolled, {len(sessions)} session(s) conducted, and no attendance records marked yet."
+
+    lines = [
+        f"📊 {cls['dept']} Year {cls['year']} Sec {cls['section']} ({date_today}) — {total} Enrolled Students, {len(sessions)} Session(s):"
+    ]
+
+    if "absent" in q:
+        for row in attendance:
+            absent_periods = [f"P{p}" for p in range(1, 8) if row.get(f"period_{p}") == "A"]
+            if absent_periods:
+                lines.append(f"• {row['student_name']} ({row['reg_no']}): Absent in {', '.join(absent_periods)}")
+        if len(lines) == 1:
+            lines.append("• No students are marked absent so far today.")
+        return "\n".join(lines)
+
+    if "present" in q:
+        for row in attendance:
+            present_periods = [f"P{p}" for p in range(1, 8) if row.get(f"period_{p}") == "P"]
+            if present_periods:
+                lines.append(f"• {row['student_name']} ({row['reg_no']}): Present in {', '.join(present_periods)}")
+        if len(lines) == 1:
+            lines.append("• No students are marked present yet today.")
+        return "\n".join(lines)
+
+    for row in attendance:
         lines.append(
-            f"- {r['reg_no']} | {r['student_name']} | {periods_str} | Present: {r['present']}/7 | Absent: {r['absent']}"
+            f"• {row['student_name']} ({row['reg_no']}): Present {row.get('present', 0)} / {row.get('total_periods', 0)} periods"
         )
+    return "\n".join(lines)
 
-    context = "\n".join(lines) if lines else "No attendance rows recorded yet for today."
-    prompt = (
-        f"You are SmartAttend AI for {cls['dept']} Year {cls['year']} Section {cls['section']} (Date: {today_str}).\n"
-        f"7-PERIOD ATTENDANCE SHEET:\n{context}\n\n"
-        f"Question: {data.prompt}\n"
-        f"Answer concisely and accurately based on the 7-period data."
-    )
 
-    if not gemini_client:
-        return {"reply": "GEMINI_API_KEY missing in backend/.env."}
+models_to_try = [
+            "gemini-3.5-flash-lite",
+            "gemini-3.5-flash",
+            "gemini-flash-latest",
+        ]
 
-    for model_name in ["gemini-2.5-flash", "gemini-2.0-flash", "gemini-1.5-flash"]:
-        try:
-            resp = gemini_client.models.generate_content(model=model_name, contents=prompt)
-            if resp and resp.text:
-                return {"reply": resp.text.strip()}
-        except Exception:
-            continue
+        for attempt in range(2):
+            for model_name in models_to_try:
+                try:
+                    url = f"https://generativelanguage.googleapis.com/v1beta/models/{model_name}:generateContent?key={GEMINI_API_KEY}"
+                    body = pyjson.dumps({
+                        "contents": [{"parts": [{"text": system_context}]}]
+                    }).encode("utf-8")
+                    req = urllib.request.Request(
+                        url,
+                        data=body,
+                        headers={"Content-Type": "application/json"},
+                        method="POST",
+                    )
+                    with urllib.request.urlopen(req, timeout=20) as resp:
+                        parsed = pyjson.loads(resp.read().decode("utf-8"))
+                        text = (
+                            parsed.get("candidates", [{}])[0]
+                            .get("content", {})
+                            .get("parts", [{}])[0]
+                            .get("text", "")
+                        )
+                        if text:
+                            return {"reply": text.strip()}
+                except urllib.error.HTTPError as http_err:
+                    # Skip deprecated/unavailable (404) or temporarily busy (429/503) models and try the next one
+                    if http_err.code in (404, 429, 503):
+                        continue
+                    err_body = http_err.read().decode("utf-8", errors="ignore")
+                    try:
+                        err_msg = pyjson.loads(err_body).get("error", {}).get("message", err_body)
+                    except Exception:
+                        err_msg = err_body
+                    return {"reply": f"Gemini API Error (HTTP {http_err.code}): {err_msg}"}
+                except Exception:
+                    continue
+            time.sleep(1.2)
 
-    return {"reply": f"Local 7-Period Summary ({today_str}):\n{context}"}
+if __name__ == "__main__":
+    import uvicorn
+    uvicorn.run("main:app", host="127.0.0.1", port=8000, reload=True)
